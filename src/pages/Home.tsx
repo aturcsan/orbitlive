@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Play, Pause, RotateCcw, Orbit, ExternalLink, Loader2, Sparkles, Sparkle, ChevronDown, ChevronUp, ChevronRight, ChevronLeft, Satellite } from 'lucide-react'
-import { GlobeScene, type SelectionInfo } from '@/lib/globe'
+import type { GlobeScene, SelectionInfo } from '@/lib/globe'
 import { getSatMeta, type SatMeta } from '@/lib/satmeta'
 import { fetchLive, fetchSnapshot, CATEGORY_META, type SatRecord, type Category, type TLESource } from '@/lib/tle'
 
@@ -23,31 +23,55 @@ function fmtUTC(ms: number): string {
 export default function Home() {
   const mountRef = useRef<HTMLDivElement>(null)
   const sceneRef = useRef<GlobeScene | null>(null)
-  const simMsRef = useRef(Date.now())
-  const lastWallRef = useRef(performance.now())
+  const simMsRef = useRef(0)
+  const lastWallRef = useRef(0)
   const rateRef = useRef(1)
   const pausedRef = useRef(false)
 
   const [tle, setTle] = useState<TLESource | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [clock, setClock] = useState(fmtUTC(Date.now()))
+  const [clock, setClock] = useState('')
   const [rate, setRate] = useState(1)
   const [paused, setPaused] = useState(false)
   const [cats, setCats] = useState<Set<Category>>(new Set(ALL_CATS))
   const [counts, setCounts] = useState<Partial<Record<Category, number>>>({})
-  const [visibleCount, setVisibleCount] = useState(0)
   const [selected, setSelected] = useState<SatRecord | null>(null)
   const [selInfo, setSelInfo] = useState<SelectionInfo | null>(null)
   const [query, setQuery] = useState('')
-  const [results, setResults] = useState<SatRecord[]>([])
   const [spin, setSpin] = useState<number>(0.35)
   const [starsVisible, setStarsVisible] = useState(true)
   const [meta, setMeta] = useState<SatMeta | null>(null)
   const [metaLoading, setMetaLoading] = useState(false)
+  const [metaSelection, setMetaSelection] = useState<SatRecord | null>(null)
   const [headerOpen, setHeaderOpen] = useState(false)
   const [legendOpen, setLegendOpen] = useState(() => window.matchMedia('(min-width: 768px)').matches)
   const [railOpen, setRailOpen] = useState(true)
   const deepLinkApplied = useRef(false)
+
+  const visibleCount = useMemo(() => {
+    if (!tle) return 0
+    return tle.records.filter((r) => cats.has(r.category)).length
+  }, [tle, cats])
+
+  const results = useMemo(() => {
+    const q = query.trim().toUpperCase()
+    if (!q || !tle) return []
+    const out: SatRecord[] = []
+    for (const r of tle.records) {
+      if (r.name.toUpperCase().includes(q) || String(r.noradId) === q) {
+        out.push(r)
+        if (out.length >= 12) break
+      }
+    }
+    return out
+  }, [query, tle])
+
+  // Reset metadata when selection changes (React "adjust state during render" pattern)
+  if (selected !== metaSelection) {
+    setMetaSelection(selected)
+    setMeta(null)
+    setMetaLoading(selected != null)
+  }
 
   const applyData = (scene: GlobeScene, t: TLESource) => {
     const prevSelectedId = selectedRef.current?.noradId
@@ -56,7 +80,6 @@ export default function Home() {
     const c: Partial<Record<Category, number>> = {}
     for (const r of t.records) c[r.category] = (c[r.category] ?? 0) + 1
     setCounts(c)
-    setVisibleCount(t.records.filter((r) => catsRef.current.has(r.category)).length)
     // re-select across data swaps
     if (prevSelectedId) {
       const match = t.records.find((r) => r.noradId === prevSelectedId)
@@ -78,51 +101,75 @@ export default function Home() {
   }
 
   const selectedRef = useRef<SatRecord | null>(null)
-  const catsRef = useRef(cats)
   useEffect(() => { selectedRef.current = selected }, [selected])
-  useEffect(() => { catsRef.current = cats }, [cats])
 
-  // init scene once
+  // init scene once (lazy-load three.js / satellite.js chunk)
   useEffect(() => {
-    if (!mountRef.current) return
-    let scene: GlobeScene
-    try {
-      scene = new GlobeScene({
-        container: mountRef.current,
-        getSimTime: () => {
-          const now = performance.now()
-          const dt = now - lastWallRef.current
-          lastWallRef.current = now
-          if (!pausedRef.current) simMsRef.current += dt * rateRef.current
-          return simMsRef.current
-        },
-        getRate: () => (pausedRef.current ? 0 : rateRef.current),
-        onSelect: (rec, info) => {
-          setSelected(rec)
-          setSelInfo(info)
-        },
-        onFrame: (ms) => setClock(fmtUTC(ms)),
+    const container = mountRef.current
+    if (!container) return
+
+    let cancelled = false
+    let scene: GlobeScene | null = null
+
+    simMsRef.current = Date.now()
+    lastWallRef.current = performance.now()
+    setClock(fmtUTC(simMsRef.current))
+
+    void (async () => {
+      try {
+        const { GlobeScene: GlobeSceneCtor } = await import('@/lib/globe')
+        if (cancelled || !mountRef.current) return
+        scene = new GlobeSceneCtor({
+          container: mountRef.current,
+          getSimTime: () => {
+            const now = performance.now()
+            const dt = now - lastWallRef.current
+            lastWallRef.current = now
+            if (!pausedRef.current) simMsRef.current += dt * rateRef.current
+            return simMsRef.current
+          },
+          getRate: () => (pausedRef.current ? 0 : rateRef.current),
+          onSelect: (rec, info) => {
+            setSelected(rec)
+            setSelInfo(info)
+          },
+          onFrame: (ms) => setClock(fmtUTC(ms)),
+        })
+        if (cancelled) {
+          scene.dispose()
+          scene = null
+          return
+        }
+      } catch (e) {
+        if (!cancelled) setError(`WebGL initialization failed: ${String(e)}`)
+        return
+      }
+
+      sceneRef.current = scene
+      // snapshot first for instant display; live CelesTrak swaps in when it arrives
+      fetchSnapshot()
+        .then((t) => {
+          if (!cancelled && scene) applyData(scene, t)
+        })
+        .catch((e) => {
+          if (!cancelled) setError(String(e))
+        })
+      fetchLive().then((t) => {
+        if (!cancelled && scene && t) applyData(scene, t)
       })
-    } catch (e) {
-      setError(`WebGL initialization failed: ${String(e)}`)
-      return
+    })()
+
+    return () => {
+      cancelled = true
+      scene?.dispose()
+      sceneRef.current = null
     }
-    sceneRef.current = scene
-    // snapshot first for instant display; live CelesTrak swaps in when it arrives
-    fetchSnapshot()
-      .then((t) => applyData(scene, t))
-      .catch((e) => setError(String(e)))
-    fetchLive().then((t) => {
-      if (t) applyData(scene, t)
-    })
-    return () => scene.dispose()
   }, [])
 
   // sync category visibility
   useEffect(() => {
     sceneRef.current?.setVisibleCategories(cats)
-    if (tle) setVisibleCount(tle.records.filter((r) => cats.has(r.category)).length)
-  }, [cats, tle])
+  }, [cats])
 
   // sync camera auto-rotate speed
   useEffect(() => {
@@ -136,14 +183,8 @@ export default function Home() {
 
   // fetch satellite metadata (image + info link) when selection changes
   useEffect(() => {
-    if (!selected) {
-      setMeta(null)
-      setMetaLoading(false)
-      return
-    }
+    if (!selected) return
     let cancelled = false
-    setMeta(null)
-    setMetaLoading(true)
     getSatMeta(selected.name).then((m) => {
       if (cancelled) return
       setMeta(m)
@@ -153,13 +194,6 @@ export default function Home() {
       cancelled = true
     }
   }, [selected])
-
-  const searchResults = useMemo(() => {
-    if (!query.trim() || !sceneRef.current) return []
-    return sceneRef.current.findSat(query)
-  }, [query])
-
-  useEffect(() => setResults(searchResults), [searchResults])
 
   const toggleCat = (c: Category) => {
     setCats((prev) => {
@@ -193,7 +227,6 @@ export default function Home() {
   const selectSat = (rec: SatRecord) => {
     sceneRef.current?.select(rec)
     setQuery('')
-    setResults([])
   }
 
   return (
